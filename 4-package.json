@@ -1,0 +1,9 @@
+{
+  "name": "nova-voice",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Server-side Gemini TTS proxy (female Hindi voice) for the Jarvis Talk app",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" }
+}
