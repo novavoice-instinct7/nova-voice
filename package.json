@@ -4,6 +4,13 @@
   "private": true,
   "description": "Server-side Gemini TTS proxy (female Hindi voice) for the Jarvis Talk app",
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=18" }
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "msedge-tts": "^2.1.1"
+  }
 }

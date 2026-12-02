@@ -64,6 +64,59 @@ function trimTail(pcm) {
   const rms = Math.sqrt(s / (n || 1));
   return rms > 4000 ? pcm.subarray(0, pcm.length - cut) : pcm;
 }
+
+// ---- fast fallback voice: Microsoft neural voices (free, ~1 s) ----
+let edgeLib = null;
+try { edgeLib = require("msedge-tts"); } catch (e) { console.log("msedge-tts missing"); }
+function pickEdgeVoice(text) {
+  if (/[\u0900-\u097F]/.test(text)) {
+    return /(\u0906\u0939\u0947|\u0906\u0939\u0947\u0924|\u0924\u0941\u092e\u094d\u0939\u0940|\u092e\u0932\u093e|\u0924\u0941\u0932\u093e|\u0915\u093e\u092f|\u0906\u0923\u093f|\u091d\u093e\u0932\u0947|\u0915\u0930\u093e\u092f\u091a\u0947|\u0938\u093e\u0902\u0917\u093e)/.test(text) && !/(\u0939\u0948|\u0939\u0948\u0902|\u0915\u094d\u092f\u093e)/.test(text) ? "mr-IN-AarohiNeural" : "hi-IN-SwaraNeural";
+  }
+  return /\b(hai|hain|aap|boss|main|mein|kya|nahi|tum|ka|ki|ko|ho|hoon|aaj)\b/i.test(text) ? "hi-IN-SwaraNeural" : "en-IN-NeerjaNeural";
+}
+async function edgeSpeak(text) {
+  let last;
+  for (let i = 0; i < 3; i++) { try { return await edgeOnce(text); } catch (e) { last = e; await new Promise((r) => setTimeout(r, 300)); } }
+  throw last;
+}
+async function edgeOnce(text) {
+  if (!edgeLib) throw new Error("no edge");
+  const t = new edgeLib.MsEdgeTTS();
+  await t.setMetadata(pickEdgeVoice(text), edgeLib.OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+  const r = t.toStream(text);
+  const a = r.audioStream || r;
+  const chunks = [];
+  await new Promise((ok, bad) => {
+    const to = setTimeout(() => bad(new Error("edge timeout")), 12000);
+    a.on("data", (d) => chunks.push(d));
+    a.on("end", () => { clearTimeout(to); ok(); });
+    a.on("error", (e) => { clearTimeout(to); bad(e); });
+  });
+  const buf = Buffer.concat(chunks);
+  if (buf.length < 800) throw new Error("edge empty");
+  return buf;
+}
+async function geminiPcm(text, key) {
+  const MODELS = [MODEL, "gemini-3.1-flash-tts-preview", "gemini-3.8-flash-lite-tts", "gemini-2.5-flash-preview-tts"].filter((m, i, a) => a.indexOf(m) === i);
+  const deadline = Date.now() + (parseInt(process.env.GEMINI_TTS_BUDGET_MS || "6000", 10));
+  for (const m of MODELS) {
+    const left = deadline - Date.now();
+    if (left < 1500) break;
+    const url = (process.env.GEMINI_BASE || "https://generativelanguage.googleapis.com") + "/v1beta/models/" + encodeURIComponent(m) + ":generateContent?key=" + encodeURIComponent(key);
+    try {
+      const g = await fetch(url, {
+        method: "POST", signal: AbortSignal.timeout(left),
+        headers: Object.assign({ "Content-Type": "application/json" }, process.env.RELAY_SECRET ? { "x-relay-secret": process.env.RELAY_SECRET } : {}),
+        body: JSON.stringify({ contents: [{ parts: [{ text }] }], generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: VOICE } } } } }),
+      });
+      const d = await g.json();
+      const b64 = d?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (g.ok && b64) return trimTail(Buffer.from(b64, "base64"));
+      if (g.status !== 429 && g.status < 500) break;
+    } catch (e) { break; }
+  }
+  return null;
+}
 async function tts(req, res) {
   const origin = req.headers.origin || "";
   if (!authorized(req)) return json(res, 401, { error: "unauthorized" }, origin);
@@ -77,39 +130,20 @@ async function tts(req, res) {
   const text = String(p.text || "").replace(/\s+/g, " ").trim().slice(0, MAX_CHARS);
   if (!text) return json(res, 400, { error: "text required" }, origin);
   const key = process.env.GEMINI_API_KEY;
-  if (!key) return json(res, 500, { error: "server missing key" }, origin);
-  // Each Gemini model has its own free-tier daily quota, so fall through to the next one on 429/5xx.
-  const MODELS = [MODEL, "gemini-3.1-flash-tts-preview", "gemini-3.8-flash-lite-tts", "gemini-2.5-flash-preview-tts"]
-    .filter((m, i, a) => a.indexOf(m) === i);
   try {
-    let g, d, ok = false;
-    for (const m of MODELS) {
-      const url = (process.env.GEMINI_BASE||"https://generativelanguage.googleapis.com")+"/v1beta/models/" + encodeURIComponent(m) +
-        ":generateContent?key=" + encodeURIComponent(key);
-      g = await fetch(url, {
-        method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, process.env.RELAY_SECRET ? { "x-relay-secret": process.env.RELAY_SECRET } : {}),
-        body: JSON.stringify({
-          contents: [{ parts: [{ text }] }],
-          generationConfig: {
-            responseModalities: ["AUDIO"],
-            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: VOICE } } },
-          },
-        }),
-      });
-      d = await g.json();
-      if (g.ok && d?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data) { ok = true; break; }
-      if (g.status !== 429 && g.status < 500) break;
+    if (process.env.VOICE_FIRST !== "edge" && key) {
+      const pcm = await geminiPcm(text, key);
+      if (pcm) {
+        const body = wav(pcm);
+        res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": body.length, ...cors(origin) });
+        return res.end(body);
+      }
     }
-    if (!ok && !g.ok) return json(res, 502, { error: "gemini error", status: g.status }, origin);
-    const b64 = d?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    if (!b64) return json(res, 502, { error: "no audio" }, origin);
-    let pcm = Buffer.from(b64, "base64");
-    pcm = trimTail(pcm);
-    const body = wav(pcm);
-    res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": body.length, ...cors(origin) });
-    res.end(body);
+    const mp3 = await edgeSpeak(text);
+    res.writeHead(200, { "Content-Type": "audio/mpeg", "Content-Length": mp3.length, ...cors(origin) });
+    res.end(mp3);
   } catch (e) {
-    json(res, 502, { error: "gemini unreachable" }, origin);
+    json(res, 502, { error: "voice unavailable" }, origin);
   }
 }
 http.createServer((req, res) => {
