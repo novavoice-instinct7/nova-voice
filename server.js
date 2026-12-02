@@ -84,10 +84,10 @@ async function tts(req, res) {
   try {
     let g, d, ok = false;
     for (const m of MODELS) {
-      const url = "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(m) +
+      const url = (process.env.GEMINI_BASE||"https://generativelanguage.googleapis.com")+"/v1beta/models/" + encodeURIComponent(m) +
         ":generateContent?key=" + encodeURIComponent(key);
       g = await fetch(url, {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, process.env.RELAY_SECRET ? { "x-relay-secret": process.env.RELAY_SECRET } : {}),
         body: JSON.stringify({
           contents: [{ parts: [{ text }] }],
           generationConfig: {
