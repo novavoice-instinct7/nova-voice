@@ -117,6 +117,27 @@ async function geminiPcm(text, key) {
   }
   return null;
 }
+let elevenOff = 0, elevenDay = "", elevenUsed = 0;
+async function elevenSpeak(text) {
+  const k = process.env.ELEVENLABS_API_KEY;
+  if (!k || Date.now() < elevenOff) return null;
+  const day = new Date().toISOString().slice(0, 10);
+  if (day !== elevenDay) { elevenDay = day; elevenUsed = 0; }
+  const t = text.slice(0, 300);
+  if (elevenUsed + t.length > parseInt(process.env.ELEVEN_DAILY_CHARS || "700", 10)) return null;
+  try {
+    const r = await fetch("https://api.elevenlabs.io/v1/text-to-speech/" + (process.env.ELEVEN_VOICE || "EXAVITQu4vr4xnSDxMaL") + "?output_format=mp3_44100_64", {
+      method: "POST", signal: AbortSignal.timeout(parseInt(process.env.ELEVEN_TIMEOUT_MS || "3000", 10)),
+      headers: { "xi-api-key": k, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: t, model_id: process.env.ELEVEN_MODEL || "eleven_flash_v2_5" }),
+    });
+    if (!r.ok) { if ([401, 402, 403, 429].includes(r.status)) elevenOff = Date.now() + 10 * 60 * 1000; return null; }
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.length < 800) return null;
+    elevenUsed += t.length;
+    return buf;
+  } catch (e) { return null; }
+}
 async function tts(req, res) {
   const origin = req.headers.origin || "";
   if (!authorized(req)) return json(res, 401, { error: "unauthorized" }, origin);
@@ -131,12 +152,20 @@ async function tts(req, res) {
   if (!text) return json(res, 400, { error: "text required" }, origin);
   const key = process.env.GEMINI_API_KEY;
   try {
-    if (process.env.VOICE_FIRST !== "edge" && key) {
+    const vf = process.env.VOICE_FIRST;
+    if (vf !== "edge" && vf !== "eleven" && key) {
       const pcm = await geminiPcm(text, key);
       if (pcm) {
         const body = wav(pcm);
         res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": body.length, ...cors(origin) });
         return res.end(body);
+      }
+    }
+    if (vf !== "edge") {
+      const el = await elevenSpeak(text);
+      if (el) {
+        res.writeHead(200, { "Content-Type": "audio/mpeg", "Content-Length": el.length, ...cors(origin) });
+        return res.end(el);
       }
     }
     const mp3 = await edgeSpeak(text);
