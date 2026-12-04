@@ -30,6 +30,7 @@ function cors(origin) {
     "Access-Control-Allow-Origin": ALLOWED_ORIGINS.has(origin) ? origin : "https://arman-nova.surge.sh",
     "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, X-Nova-Token",
+    "Access-Control-Expose-Headers": "X-Voice, X-Voice-Note",
     "Vary": "Origin",
   };
 }
@@ -117,13 +118,14 @@ async function geminiPcm(text, key) {
   }
   return null;
 }
-let elevenOff = 0, elevenDay = "", elevenUsed = 0;
+let geminiOff = 0, elevenOff = 0, elevenDay = "", elevenUsed = 0;
 async function elevenSpeak(text) {
   const k = process.env.ELEVENLABS_API_KEY;
   if (!k || Date.now() < elevenOff) return null;
   const day = new Date().toISOString().slice(0, 10);
   if (day !== elevenDay) { elevenDay = day; elevenUsed = 0; }
-  const t = text.slice(0, 300);
+  const t = text;
+  if (t.length > 250) return null;
   if (elevenUsed + t.length > parseInt(process.env.ELEVEN_DAILY_CHARS || "700", 10)) return null;
   try {
     const r = await fetch("https://api.elevenlabs.io/v1/text-to-speech/" + (process.env.ELEVEN_VOICE || "EXAVITQu4vr4xnSDxMaL") + "?output_format=mp3_44100_64", {
@@ -151,26 +153,35 @@ async function tts(req, res) {
   const text = String(p.text || "").replace(/\s+/g, " ").trim().slice(0, MAX_CHARS);
   if (!text) return json(res, 400, { error: "text required" }, origin);
   const key = process.env.GEMINI_API_KEY;
+  const newClient = typeof p.lily === "boolean";
+  const vf = process.env.VOICE_FIRST;
+  const send = (buf, type, voice, note) => {
+    const h = { "Content-Type": type, "Content-Length": buf.length, "X-Voice": voice, ...cors(origin) };
+    if (note) h["X-Voice-Note"] = note;
+    res.writeHead(200, h);
+    res.end(buf);
+  };
   try {
-    const vf = process.env.VOICE_FIRST;
-    if (vf !== "edge" && vf !== "eleven" && key) {
+    /* old app (no lily flag): keep the env-chosen order. New app: Gemini first (with a breaker), then Lily only if the user turned her on, else the fast voice. */
+    const tryGemini = key && (newClient ? Date.now() >= geminiOff : (vf !== "edge" && vf !== "eleven"));
+    const t0 = Date.now();
+    if (tryGemini) {
       const pcm = await geminiPcm(text, key);
       if (pcm) {
-        const body = wav(pcm);
-        res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": body.length, ...cors(origin) });
-        return res.end(body);
+        if (newClient && Date.now() - t0 > 4500) geminiOff = Date.now() + parseInt(process.env.GEMINI_OFF_MS || "1200000", 10);
+        return send(wav(pcm), "audio/wav", "gemini");
       }
+      if (newClient) geminiOff = Date.now() + parseInt(process.env.GEMINI_OFF_MS || "1200000", 10);
     }
-    if (vf !== "edge") {
+    const wantEleven = newClient ? p.lily === true : vf !== "edge";
+    let note = "";
+    if (wantEleven) {
       const el = await elevenSpeak(text);
-      if (el) {
-        res.writeHead(200, { "Content-Type": "audio/mpeg", "Content-Length": el.length, ...cors(origin) });
-        return res.end(el);
-      }
+      if (el) return send(el, "audio/mpeg", "eleven");
+      note = "lily-unavailable";
     }
     const mp3 = await edgeSpeak(text);
-    res.writeHead(200, { "Content-Type": "audio/mpeg", "Content-Length": mp3.length, ...cors(origin) });
-    res.end(mp3);
+    return send(mp3, "audio/mpeg", "fast", note);
   } catch (e) {
     json(res, 502, { error: "voice unavailable" }, origin);
   }
