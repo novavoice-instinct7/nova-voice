@@ -256,9 +256,10 @@ async function chat(req, res) {
     return out;
   }
 
-  async function novaLive(msg) {
+  async function novaLive(full) {
     if (process.env.NOVA_LIVE === "0") return { ctx: "", sources: [] };
-    if (!NOVA_LIVE_RE.test(msg) || NOVA_SMALLTALK_RE.test(msg.trim())) return { ctx: "", sources: [] };
+    const msg = String(full).split("Boss ka sawaal:").pop().trim();
+    if (!NOVA_LIVE_RE.test(msg) || NOVA_SMALLTALK_RE.test(msg)) return { ctx: "", sources: [] };
     const today = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "full", timeStyle: "short" });
     const q = canonQuery(msg);
     const out = [];
